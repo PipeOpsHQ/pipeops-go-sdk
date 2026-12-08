@@ -64,6 +64,7 @@ func fastRetryClient(t *testing.T, url string) *Client {
 		RetryWaitMin: time.Millisecond,
 		RetryWaitMax: 2 * time.Millisecond,
 		RetryPolicy:  defaultRetryPolicy,
+		InFlightWait: 2 * time.Second,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -346,5 +347,78 @@ func TestCallerBodyIsClosed(t *testing.T) {
 	}
 	if got := seen(); len(got) != 1 || got[0].body != payload {
 		t.Fatalf("sent %+v", got)
+	}
+}
+
+func TestInFlightWaitDoesNotUseRetries(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, n int) {
+		if n <= 3 {
+			w.Header().Set("X-Idempotency-Status", "processing")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("X-Idempotency-Status", "cached")
+		w.WriteHeader(http.StatusOK)
+	})
+	// One retry allowed, three "still running" answers: the wait must not
+	// count against retries.
+	c, err := NewClient(srv.URL, WithRetryConfig(&RetryConfig{MaxRetries: 1, RetryWaitMin: time.Millisecond, RetryWaitMax: time.Millisecond, InFlightWait: 10 * time.Second}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := postDeploy(t, c, WithIdempotencyKey(context.Background(), "k4")); err != nil {
+		t.Fatalf("Do() error = %v", err)
+	}
+	got := seen()
+	if len(got) != 4 {
+		t.Fatalf("asks = %d, want 4", len(got))
+	}
+	for _, r := range got {
+		if r.key != "k4" {
+			t.Fatalf("every ask must reuse the key, got %+v", got)
+		}
+	}
+}
+
+func TestInFlightWaitEndsWithAnInFlightError(t *testing.T) {
+	srv, _ := retryServer(t, func(w http.ResponseWriter, _ int) {
+		w.Header().Set("X-Idempotency-Status", "processing")
+		w.WriteHeader(http.StatusConflict)
+	})
+	c, err := NewClient(srv.URL, WithRetryConfig(&RetryConfig{MaxRetries: 3, InFlightWait: 1200 * time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	err = postDeploy(t, c, WithIdempotencyKey(context.Background(), "k5"))
+	if !IsIdempotencyKeyInFlight(err) {
+		t.Fatalf("want an in-flight error, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second || elapsed > 5*time.Second {
+		t.Fatalf("waited %v, want about the 1.2s budget", elapsed)
+	}
+}
+
+func TestRetryConfigWithoutPolicyUsesTheDefault(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, n int) {
+		if n == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	c, err := NewClient(srv.URL, WithRetryConfig(&RetryConfig{MaxRetries: 2, RetryWaitMin: time.Millisecond, RetryWaitMax: time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := c.NewRequest(http.MethodGet, "project/p1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Do(context.Background(), req, nil); err != nil {
+		t.Fatalf("Do() error = %v", err)
+	}
+	if got := len(seen()); got != 2 {
+		t.Fatalf("attempts = %d, want 2", got)
 	}
 }

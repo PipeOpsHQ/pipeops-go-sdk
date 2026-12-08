@@ -93,10 +93,12 @@ The client retries for you:
   only on `429` or when the connection to the API (or its proxy) could not be
   opened.
 - A keyed write that gets `409` with `X-Idempotency-Status: processing` (the
-  same key is still running) is asked again with the same key after a
-  backoff. If retries run out, the `409` is returned: the operation is still
-  running, so check its status or retry later with the same key, not a new
-  one.
+  same key is still running) is asked again with the same key until it
+  finishes, for up to `RetryConfig.InFlightWait` (default 30s; this does not
+  use `MaxRetries`). If it is still running after that, the `409` is returned
+  and `pipeops.IsIdempotencyKeyInFlight(err)` reports it: the operation is
+  under way, so check its status or retry later with the same key, never a
+  new one.
 
 ### Retrying writes safely
 
