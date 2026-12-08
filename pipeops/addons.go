@@ -964,10 +964,6 @@ func withAddonWorkspaceQuery(_ context.Context, _ *Client, path string) string {
 	return path
 }
 
-type addonWorkspaceOptions struct {
-	Workspace string `url:"workspace,omitempty"`
-}
-
 // BulkDeleteDeploymentsRequest represents a request to bulk delete deployments.
 type BulkDeleteDeploymentsRequest struct {
 	DeploymentUIDs []string `json:"deployment_uids"`
