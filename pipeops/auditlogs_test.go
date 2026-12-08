@@ -40,7 +40,7 @@ func TestAuditLogService_ListProject(t *testing.T) {
 			t.Fatalf("from = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		if err := json.NewEncoder(w).Encode(map[string]interface{}{
 			"success": true,
 			"message": "fetched project audit logs successfully",
 			"data": []map[string]interface{}{
@@ -62,7 +62,9 @@ func TestAuditLogService_ListProject(t *testing.T) {
 				},
 			},
 			"pagination": map[string]interface{}{"total": 1, "limit": 25, "offset": 5},
-		})
+		}); err != nil {
+			t.Errorf("encode: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -125,7 +127,7 @@ func TestAuditLogService_ListWorkspace(t *testing.T) {
 			t.Fatalf("search = %q", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
+		if _, err := w.Write([]byte(`{
 			"success": true,
 			"message": "fetched workspace audit logs successfully",
 			"data": [{
@@ -139,7 +141,9 @@ func TestAuditLogService_ListWorkspace(t *testing.T) {
 				"actor": {"type": "agent", "label": "cortex"}
 			}],
 			"pagination": {"total": 12, "limit": 20, "offset": 0}
-		}`))
+		}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -171,7 +175,9 @@ func TestAuditLogService_ListWorkspaceRequiresWorkspace(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/workspace" || r.URL.Path == "/workspaces" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"success":true,"data":[]}`))
+			if _, err := w.Write([]byte(`{"success":true,"data":[]}`)); err != nil {
+				t.Errorf("write: %v", err)
+			}
 			return
 		}
 		t.Fatalf("unexpected path %s", r.URL.Path)

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `WithIdempotencyKey(ctx, key)` sends `X-Idempotency-Key` on writes so they can be retried safely; `IsIdempotencyKeyInFlight(err)` detects the API's "same key still running" `409`. Do keeps asking with the same key for up to `RetryConfig.InFlightWait` (default 30s) before returning it. A `RetryConfig` without a `RetryPolicy` now uses the default policy instead of panicking.
 - `AuditLogService.ListProject` / `ListWorkspace` — historical project activity via `GET /project/audit-logs/:uuid` and `GET /project/workspace-audit-logs` (filters: action, actor_type, category, search, from/to, pagination). Replaces the stub that called non-existent `/audit/logs`.
 - `SandboxService.Exec` — run non-interactive commands in a sandbox via `POST /api/v1/sandboxes/:id/exec` (`command` / `cmd`, stdout/stderr/exit_code)
 - `SandboxService.ListFiles` / `ReadFile` — list directories and read file content via `GET .../files` and `.../files/content`
@@ -23,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Path contract tests for GitOps and Project Groups services
 
 ### Fixed
+- Retried requests were sent with an empty body (`http: ContentLength=N with Body length 0`); the body is now rebuilt for every attempt, and the last attempt's API error message is kept.
 - `Project.CustomDomainName` accepts both string and string-array JSON (project/fetch splits domains into an array).
 
 ### Changed
+- **Behavior change:** `Client.Do` no longer resends a `POST`, `PUT`, `PATCH` or `DELETE` after a network error or `5xx` unless it carries an idempotency key, because the write may already have run. Without a key a write is retried only on `429` or when the connection could not be opened, whatever `RetryPolicy` returns.
 - `CreateProjectRequest` now matches control-plane `POST /project/create` (clusterUUID, environment_uuid, buildSettings, envVariables, networkSettings, workspace_uuid, …). Legacy `server_id` / `environment_id` / `build_command` fields are removed.
 - `Project.CustomDomainName` type is `FlexibleCSVString` (string-compatible via `.String()` / `.First()`).
 - GitHub Actions CI workflow for automated testing and linting

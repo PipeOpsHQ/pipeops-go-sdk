@@ -26,6 +26,9 @@ const (
 	defaultMaxRetries   = 3
 	defaultRetryWaitMin = 100 * time.Millisecond
 	defaultRetryWaitMax = 5 * time.Second
+	// defaultInFlightWait is how long Do keeps asking about a keyed write
+	// that the API reports is still running under the same key.
+	defaultInFlightWait = 30 * time.Second
 )
 
 // RetryConfig configures retry behavior for failed requests.
@@ -34,9 +37,17 @@ type RetryConfig struct {
 	RetryWaitMin time.Duration
 	RetryWaitMax time.Duration
 	RetryPolicy  RetryPolicy
+	// InFlightWait is how long a keyed write keeps asking, with the same
+	// key, while the API answers 409 X-Idempotency-Status: processing. It
+	// does not use MaxRetries. Zero means the default (30s); negative turns
+	// the wait off.
+	InFlightWait time.Duration
 }
 
-// RetryPolicy determines if a request should be retried.
+// RetryPolicy determines if a request should be retried. Do still refuses
+// to resend a write that may already have run on the server: a POST, PUT,
+// PATCH or DELETE without an idempotency key is retried only on 429 or when
+// the connection could not be opened, whatever the policy returns.
 type RetryPolicy func(ctx context.Context, resp *http.Response, err error) (bool, error)
 
 // Logger is an interface for logging SDK operations.
@@ -385,17 +396,116 @@ func (c *Client) NewRequest(method, urlStr string, body interface{}) (*http.Requ
 	return req, nil
 }
 
+// IdempotencyKeyHeader is the header the PipeOps API reads to deduplicate
+// retried writes.
+const IdempotencyKeyHeader = "X-Idempotency-Key"
+
+type idempotencyKeyCtxKey struct{}
+
+// WithIdempotencyKey returns a context that makes every write sent with it
+// carry key in the X-Idempotency-Key header, and lets the client retry those
+// writes after a lost response or a 5xx.
+//
+// One key is one operation on one endpoint. Use it only for a call to an
+// endpoint that stores responses by key (such as Projects.Deploy), which
+// then runs the write once and replays the stored response for repeats.
+// Reuse the key when you retry that operation yourself; do not send other
+// writes with the same context, because they will carry the key too and
+// will be retried even if their endpoint ignores it.
+func WithIdempotencyKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, idempotencyKeyCtxKey{}, key)
+}
+
+// IdempotencyKeyFromContext returns the key set by WithIdempotencyKey.
+func IdempotencyKeyFromContext(ctx context.Context) string {
+	if key, ok := ctx.Value(idempotencyKeyCtxKey{}).(string); ok {
+		return key
+	}
+	return ""
+}
+
+// isIdempotentMethod reports whether repeating a request with this method
+// has the same effect as sending it once.
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, "":
+		return true
+	}
+	return false
+}
+
+// notSent reports whether the request certainly never reached the server:
+// the response was 429 (rejected before it ran), or the connection to the
+// server or its proxy could not be opened. Other failures, such as a TLS
+// handshake error, are treated as possibly sent, which only costs a retry.
+func notSent(resp *http.Response, err error) bool {
+	if err == nil {
+		return resp != nil && resp.StatusCode == http.StatusTooManyRequests
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect")
+}
+
+// inFlightWait returns how long to wait on a key that is still running.
+func (c *Client) inFlightWait() time.Duration {
+	switch w := c.retryConfig.InFlightWait; {
+	case w < 0:
+		return 0
+	case w == 0:
+		return defaultInFlightWait
+	default:
+		return w
+	}
+}
+
+// inFlightPoll is the pause before the n-th repeat ask about a running key:
+// 500ms, 1s, 2s, then 4s.
+func inFlightPoll(n int) time.Duration {
+	if n > 3 {
+		n = 3
+	}
+	return 500 * time.Millisecond << n
+}
+
+// stillRunning reports whether the server answered that an earlier request
+// with the same idempotency key is still being processed. The write is
+// running, so waiting and asking again with the same key is safe.
+func stillRunning(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode == http.StatusConflict &&
+		resp.Header.Get("X-Idempotency-Status") == "processing"
+}
+
 // Do sends an API request and returns the API response with automatic retry logic.
+//
+// GET and other idempotent requests are retried on network errors, 429 and
+// 5xx. A write (POST, PUT, PATCH, DELETE) may already have run on the server
+// when its response is lost or it fails with 5xx, so it is retried in those
+// cases only when it carries an idempotency key (see WithIdempotencyKey, or
+// an X-Idempotency-Key header on the request). Without one, a write is only
+// retried when it certainly never ran: on 429, or when the connection could
+// not be opened. A keyed write that gets 409 because the same key is still
+// being processed is asked again, with the same key, after a backoff.
 func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*http.Response, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context must be non-nil")
 	}
+
+	if key := IdempotencyKeyFromContext(ctx); key != "" && req.Header.Get(IdempotencyKeyHeader) == "" && !isIdempotentMethod(req.Method) {
+		req.Header.Set(IdempotencyKeyHeader, key)
+	}
+	keyed := req.Header.Get(IdempotencyKeyHeader) != ""
+	safeToRepeat := isIdempotentMethod(req.Method) || keyed
+	// A body that cannot be rebuilt cannot be sent twice.
+	canResend := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 
 	safeURL := strings.ReplaceAll(req.URL.String(), "\n", "")
 	safeURL = strings.ReplaceAll(safeURL, "\r", "")
 
 	var resp *http.Response
 	var err error
+	attempts := 0
+	var inFlightDeadline time.Time
+	inFlightPolls := 0
 
 	// Retry loop
 	for attempt := 0; attempt <= c.retryConfig.MaxRetries; attempt++ {
@@ -420,32 +530,82 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			}
 		}
 
-		// Clone request for retry (important for request body)
+		// Clone the request for this attempt. Clone shares the body, which an
+		// earlier attempt (or an earlier Do with this request) may already
+		// have read, so rebuild it.
 		reqClone := req.Clone(ctx)
+		if req.GetBody != nil {
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return nil, fmt.Errorf("rebuild request body for retry: %w", bodyErr)
+			}
+			// The caller's own body is never sent; close it as the transport
+			// would have.
+			if attempt == 0 && req.Body != nil && req.Body != http.NoBody {
+				//nolint:errcheck // Best effort close of the unused original body
+				req.Body.Close()
+			}
+			reqClone.Body = body
+		}
 
 		// Make the request
+		attempts++
 		resp, err = c.client.Do(reqClone)
 
 		// Check if we should retry
-		shouldRetry, checkErr := c.retryConfig.RetryPolicy(ctx, resp, err)
+		policy := c.retryConfig.RetryPolicy
+		if policy == nil {
+			policy = defaultRetryPolicy
+		}
+		shouldRetry, checkErr := policy(ctx, resp, err)
 
 		if checkErr != nil {
 			return nil, checkErr
+		}
+
+		// The same key is still running on the server. Ask again with the
+		// same key until it finishes, within InFlightWait; this does not use
+		// up retries. When the wait ends the 409 is returned, and
+		// IsIdempotencyKeyInFlight reports it.
+		if keyed && err == nil && stillRunning(resp) {
+			if inFlightDeadline.IsZero() {
+				inFlightDeadline = time.Now().Add(c.inFlightWait())
+			}
+			wait := inFlightPoll(inFlightPolls)
+			if remaining := time.Until(inFlightDeadline); remaining < wait {
+				wait = remaining
+			}
+			if wait <= 0 {
+				break
+			}
+			inFlightPolls++
+			//nolint:errcheck // Best effort drain before asking again
+			io.Copy(io.Discard, resp.Body)
+			//nolint:errcheck // Best effort close before asking again
+			resp.Body.Close()
+			c.logger.Warn("Request with this idempotency key is still running; waiting",
+				"wait_duration", wait, "method", req.Method, "url", safeURL)
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			attempt-- // not a retry
+			continue
+		}
+
+		// Never repeat a write that may already have run unless the server
+		// can deduplicate it.
+		if shouldRetry && (!canResend || (!safeToRepeat && !notSent(resp, err))) {
+			shouldRetry = false
 		}
 
 		if !shouldRetry {
 			break
 		}
 
-		// If we have a response, drain and close the body before retrying
-		if resp != nil {
-			//nolint:errcheck // Best effort drain before retry
-			io.Copy(io.Discard, resp.Body)
-			//nolint:errcheck // Best effort close before retry
-			resp.Body.Close()
-		}
-
-		// Don't retry if this was the last attempt
+		// Don't retry if this was the last attempt. Keep its response body
+		// for the caller: it carries the API's error message.
 		if attempt == c.retryConfig.MaxRetries {
 			c.logger.Error("Max retries exceeded",
 				"attempts", attempt+1,
@@ -453,6 +613,14 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 				"url", safeURL,
 			)
 			break
+		}
+
+		// Drain and close the body before the next attempt
+		if resp != nil {
+			//nolint:errcheck // Best effort drain before retry
+			io.Copy(io.Discard, resp.Body)
+			//nolint:errcheck // Best effort close before retry
+			resp.Body.Close()
 		}
 	}
 
@@ -463,7 +631,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			return nil, ctx.Err()
 		default:
 		}
-		return nil, fmt.Errorf("request failed after %d attempts: %w", c.retryConfig.MaxRetries+1, err)
+		return nil, fmt.Errorf("request failed after %d attempt(s): %w", attempts, err)
 	}
 
 	// Defer closing response body
@@ -551,7 +719,20 @@ func CheckResponse(r *http.Response) error {
 	if err == nil && data != nil {
 		if unmarshalErr := json.Unmarshal(data, errorResponse); unmarshalErr != nil {
 			errorResponse.Message = strings.TrimSpace(string(data))
+		} else if errorResponse.Message == "" {
+			// Some API middleware reports {"error": "..."} instead of message.
+			var alt struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(data, &alt) == nil {
+				errorResponse.Message = alt.Error
+			}
 		}
+	}
+
+	if IsIdempotencyKeyInFlight(errorResponse) {
+		errorResponse.Message = "an earlier request with the same idempotency key is still running; " +
+			"retry later with the same key to get its result (a new key would run the operation again)"
 	}
 
 	// Try to get a meaningful error message
@@ -560,6 +741,14 @@ func CheckResponse(r *http.Response) error {
 	}
 
 	return errorResponse
+}
+
+// IsIdempotencyKeyInFlight reports whether err is the API's answer that an
+// earlier request with the same idempotency key is still running. The
+// operation is under way: retry later with the same key, never a new one.
+func IsIdempotencyKeyInFlight(err error) bool {
+	var apiErr *ErrorResponse
+	return errors.As(err, &apiErr) && stillRunning(apiErr.Response)
 }
 
 // RateLimitError represents a rate limit error from the API.
