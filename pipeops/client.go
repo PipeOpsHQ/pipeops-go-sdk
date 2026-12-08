@@ -508,6 +508,12 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			if bodyErr != nil {
 				return nil, fmt.Errorf("rebuild request body for retry: %w", bodyErr)
 			}
+			// The caller's own body is never sent; close it as the transport
+			// would have.
+			if attempt == 0 && req.Body != nil && req.Body != http.NoBody {
+				//nolint:errcheck // Best effort close of the unused original body
+				req.Body.Close()
+			}
 			reqClone.Body = body
 		}
 
@@ -651,7 +657,20 @@ func CheckResponse(r *http.Response) error {
 	if err == nil && data != nil {
 		if unmarshalErr := json.Unmarshal(data, errorResponse); unmarshalErr != nil {
 			errorResponse.Message = strings.TrimSpace(string(data))
+		} else if errorResponse.Message == "" {
+			// Some API middleware reports {"error": "..."} instead of message.
+			var alt struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(data, &alt) == nil {
+				errorResponse.Message = alt.Error
+			}
 		}
+	}
+
+	if IsIdempotencyKeyInFlight(errorResponse) {
+		errorResponse.Message = "an earlier request with the same idempotency key is still running; " +
+			"retry later with the same key to get its result (a new key would run the operation again)"
 	}
 
 	// Try to get a meaningful error message
@@ -660,6 +679,14 @@ func CheckResponse(r *http.Response) error {
 	}
 
 	return errorResponse
+}
+
+// IsIdempotencyKeyInFlight reports whether err is the API's answer that an
+// earlier request with the same idempotency key is still running. The
+// operation is under way: retry later with the same key, never a new one.
+func IsIdempotencyKeyInFlight(err error) bool {
+	var apiErr *ErrorResponse
+	return errors.As(err, &apiErr) && stillRunning(apiErr.Response)
 }
 
 // RateLimitError represents a rate limit error from the API.

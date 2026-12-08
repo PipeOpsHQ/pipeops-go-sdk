@@ -286,3 +286,65 @@ func TestErrorReportsTheAttemptsMade(t *testing.T) {
 		t.Fatalf("want the real attempt count, got %v", err)
 	}
 }
+
+func TestInFlightConflictTellsTheCallerToReuseTheKey(t *testing.T) {
+	srv, _ := retryServer(t, func(w http.ResponseWriter, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Idempotency-Status", "processing")
+		w.WriteHeader(http.StatusConflict)
+		if _, err := w.Write([]byte(`{"error":"request with this idempotency key is already in flight; retry shortly"}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	})
+	err := postDeploy(t, fastRetryClient(t, srv.URL), WithIdempotencyKey(context.Background(), "k3"))
+	if !IsIdempotencyKeyInFlight(err) {
+		t.Fatalf("want an in-flight error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "same key") {
+		t.Fatalf("the error must tell the caller to reuse the key: %v", err)
+	}
+}
+
+func TestErrorFieldIsUsedWhenThereIsNoMessage(t *testing.T) {
+	srv, _ := retryServer(t, func(w http.ResponseWriter, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		if _, err := w.Write([]byte(`{"error":"project is archived"}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	})
+	err := postDeploy(t, fastRetryClient(t, srv.URL), context.Background())
+	if err == nil || !strings.Contains(err.Error(), "project is archived") {
+		t.Fatalf("want the API's error text, got %v", err)
+	}
+}
+
+type closeTracker struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeTracker) Close() error { c.closed = true; return nil }
+
+func TestCallerBodyIsClosed(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, _ int) { w.WriteHeader(http.StatusOK) })
+	c := fastRetryClient(t, srv.URL)
+	req, err := c.NewRequest(http.MethodPost, "project/redeploy/p1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const payload = `{"branch":"main"}`
+	orig := &closeTracker{Reader: strings.NewReader(payload)}
+	req.Body = orig
+	req.ContentLength = int64(len(payload))
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(payload)), nil }
+	if _, err := c.Do(context.Background(), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !orig.closed {
+		t.Fatal("the caller's original body was left open")
+	}
+	if got := seen(); len(got) != 1 || got[0].body != payload {
+		t.Fatalf("sent %+v", got)
+	}
+}
