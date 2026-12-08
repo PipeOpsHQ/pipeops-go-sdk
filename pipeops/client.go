@@ -385,17 +385,77 @@ func (c *Client) NewRequest(method, urlStr string, body interface{}) (*http.Requ
 	return req, nil
 }
 
+// IdempotencyKeyHeader is the header the PipeOps API reads to deduplicate
+// retried writes.
+const IdempotencyKeyHeader = "X-Idempotency-Key"
+
+type idempotencyKeyCtxKey struct{}
+
+// WithIdempotencyKey returns a context that makes every write sent with it
+// carry key in the X-Idempotency-Key header. The API runs a write once per
+// key and replays the stored response for repeats, so a write that carries a
+// key is safe to retry. Use one key per logical operation, and reuse it when
+// you retry that operation yourself.
+func WithIdempotencyKey(ctx context.Context, key string) context.Context {
+	return context.WithValue(ctx, idempotencyKeyCtxKey{}, key)
+}
+
+// IdempotencyKeyFromContext returns the key set by WithIdempotencyKey.
+func IdempotencyKeyFromContext(ctx context.Context) string {
+	if key, ok := ctx.Value(idempotencyKeyCtxKey{}).(string); ok {
+		return key
+	}
+	return ""
+}
+
+// isIdempotentMethod reports whether repeating a request with this method
+// has the same effect as sending it once.
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, "":
+		return true
+	}
+	return false
+}
+
+// notSent reports whether the request certainly never reached the server:
+// the response was 429 (rejected before it ran), or the connection could
+// not be opened.
+func notSent(resp *http.Response, err error) bool {
+	if err == nil {
+		return resp != nil && resp.StatusCode == http.StatusTooManyRequests
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
 // Do sends an API request and returns the API response with automatic retry logic.
+//
+// GET and other idempotent requests are retried on network errors, 429 and
+// 5xx. A write (POST, PUT, PATCH, DELETE) may already have run on the server
+// when its response is lost or it fails with 5xx, so it is retried in those
+// cases only when it carries an idempotency key (see WithIdempotencyKey, or
+// an X-Idempotency-Key header on the request). Without one, a write is only
+// retried when it certainly never ran: on 429, or when the connection could
+// not be opened.
 func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*http.Response, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context must be non-nil")
 	}
+
+	if key := IdempotencyKeyFromContext(ctx); key != "" && req.Header.Get(IdempotencyKeyHeader) == "" && !isIdempotentMethod(req.Method) {
+		req.Header.Set(IdempotencyKeyHeader, key)
+	}
+	safeToRepeat := isIdempotentMethod(req.Method) || req.Header.Get(IdempotencyKeyHeader) != ""
+	// A body that cannot be rebuilt cannot be sent twice.
+	canResend := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 
 	safeURL := strings.ReplaceAll(req.URL.String(), "\n", "")
 	safeURL = strings.ReplaceAll(safeURL, "\r", "")
 
 	var resp *http.Response
 	var err error
+	attempts := 0
 
 	// Retry loop
 	for attempt := 0; attempt <= c.retryConfig.MaxRetries; attempt++ {
@@ -420,10 +480,19 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			}
 		}
 
-		// Clone request for retry (important for request body)
+		// Clone the request for this attempt. Clone shares the body, which
+		// the previous attempt has already read, so rebuild it.
 		reqClone := req.Clone(ctx)
+		if attempt > 0 && req.GetBody != nil {
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return nil, fmt.Errorf("rebuild request body for retry: %w", bodyErr)
+			}
+			reqClone.Body = body
+		}
 
 		// Make the request
+		attempts++
 		resp, err = c.client.Do(reqClone)
 
 		// Check if we should retry
@@ -431,6 +500,12 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 
 		if checkErr != nil {
 			return nil, checkErr
+		}
+
+		// Never repeat a write that may already have run unless the server
+		// can deduplicate it.
+		if shouldRetry && (!canResend || (!safeToRepeat && !notSent(resp, err))) {
+			shouldRetry = false
 		}
 
 		if !shouldRetry {
@@ -463,7 +538,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			return nil, ctx.Err()
 		default:
 		}
-		return nil, fmt.Errorf("request failed after %d attempts: %w", c.retryConfig.MaxRetries+1, err)
+		return nil, fmt.Errorf("request failed after %d attempt(s): %w", attempts, err)
 	}
 
 	// Defer closing response body

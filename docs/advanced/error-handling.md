@@ -84,6 +84,32 @@ if err != nil {
 
 ## Retry Logic
 
+The client retries for you:
+
+- `GET` and other read requests are retried on network errors, `429` and `5xx`.
+- Writes (`POST`, `PUT`, `PATCH`, `DELETE`) may already have run when their
+  response is lost or they fail with `5xx`. They are retried in those cases
+  only when they carry an idempotency key. Without one, a write is retried
+  only on `429` or when the connection could not be opened.
+
+### Retrying writes safely
+
+Attach a key to the context. On endpoints that support it (such as
+`Projects.Deploy`), the API runs a write once per key and replays the stored
+response for repeats, for 24 hours:
+
+```go
+ctx := pipeops.WithIdempotencyKey(ctx, "deploy-"+projectID+"-"+requestID)
+_, err := client.Projects.Deploy(ctx, projectID, opts)
+```
+
+Use one key per logical operation, and reuse the same key if you retry the
+operation yourself after an error. A new key is a new operation. Only set a
+key on endpoints that honor it: the client retries keyed writes, and an
+endpoint that ignores the key can run them more than once.
+
+### Custom retry logic
+
 Implement custom retry logic:
 
 ```go
