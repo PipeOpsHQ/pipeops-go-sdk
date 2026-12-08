@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -193,4 +194,95 @@ type roundTripCounter struct {
 func (r roundTripCounter) RoundTrip(req *http.Request) (*http.Response, error) {
 	r.count()
 	return r.next.RoundTrip(req)
+}
+
+func TestCallerSetKeyIsKept(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, _ int) { w.WriteHeader(http.StatusOK) })
+	c := fastRetryClient(t, srv.URL)
+	req, err := c.NewRequest(http.MethodPost, "project/redeploy/p1", map[string]string{"branch": "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(IdempotencyKeyHeader, "caller-key")
+	if _, err := c.Do(WithIdempotencyKey(context.Background(), "context-key"), req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := seen(); len(got) != 1 || got[0].key != "caller-key" {
+		t.Fatalf("want the caller's key to win, got %+v", got)
+	}
+}
+
+func TestKeyedWriteWaitsWhileTheSameKeyIsStillRunning(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, n int) {
+		if n == 1 {
+			w.Header().Set("X-Idempotency-Status", "processing")
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("X-Idempotency-Status", "cached")
+		w.WriteHeader(http.StatusOK)
+	})
+	ctx := WithIdempotencyKey(context.Background(), "k1")
+	if err := postDeploy(t, fastRetryClient(t, srv.URL), ctx); err != nil {
+		t.Fatalf("Do() error = %v", err)
+	}
+	if got := seen(); len(got) != 2 || got[1].key != "k1" {
+		t.Fatalf("want a second ask with the same key, got %+v", got)
+	}
+}
+
+func TestUnkeyedConflictIsNotRetried(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, _ int) {
+		w.Header().Set("X-Idempotency-Status", "processing")
+		w.WriteHeader(http.StatusConflict)
+	})
+	if err := postDeploy(t, fastRetryClient(t, srv.URL), context.Background()); err == nil {
+		t.Fatal("want an error")
+	}
+	if got := len(seen()); got != 1 {
+		t.Fatalf("attempts = %d, want 1", got)
+	}
+}
+
+func TestLastAttemptKeepsTheAPIErrorMessage(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, _ int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if _, err := w.Write([]byte(`{"message":"cluster is unreachable"}`)); err != nil {
+			t.Errorf("write: %v", err)
+		}
+	})
+	err := postDeploy(t, fastRetryClient(t, srv.URL), WithIdempotencyKey(context.Background(), "k2"))
+	if got := len(seen()); got != 4 {
+		t.Fatalf("attempts = %d, want 4", got)
+	}
+	if err == nil || !strings.Contains(err.Error(), "cluster is unreachable") {
+		t.Fatalf("the last response's message was lost: %v", err)
+	}
+}
+
+func TestRequestCanBeSentTwice(t *testing.T) {
+	srv, seen := retryServer(t, func(w http.ResponseWriter, _ int) { w.WriteHeader(http.StatusOK) })
+	c := fastRetryClient(t, srv.URL)
+	req, err := c.NewRequest(http.MethodPost, "project/redeploy/p1", map[string]string{"branch": "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := c.Do(context.Background(), req, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := seen()
+	if len(got) != 2 || got[1].body == "" || got[1].body != got[0].body {
+		t.Fatalf("second Do sent a different body: %+v", got)
+	}
+}
+
+func TestErrorReportsTheAttemptsMade(t *testing.T) {
+	srv, _ := retryServer(t, func(w http.ResponseWriter, _ int) { dropConnection(w) })
+	err := postDeploy(t, fastRetryClient(t, srv.URL), context.Background())
+	if err == nil || !strings.Contains(err.Error(), "after 1 attempt(s)") {
+		t.Fatalf("want the real attempt count, got %v", err)
+	}
 }

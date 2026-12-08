@@ -36,7 +36,10 @@ type RetryConfig struct {
 	RetryPolicy  RetryPolicy
 }
 
-// RetryPolicy determines if a request should be retried.
+// RetryPolicy determines if a request should be retried. Do still refuses
+// to resend a write that may already have run on the server: a POST, PUT,
+// PATCH or DELETE without an idempotency key is retried only on 429 or when
+// the connection could not be opened, whatever the policy returns.
 type RetryPolicy func(ctx context.Context, resp *http.Response, err error) (bool, error)
 
 // Logger is an interface for logging SDK operations.
@@ -392,10 +395,15 @@ const IdempotencyKeyHeader = "X-Idempotency-Key"
 type idempotencyKeyCtxKey struct{}
 
 // WithIdempotencyKey returns a context that makes every write sent with it
-// carry key in the X-Idempotency-Key header. The API runs a write once per
-// key and replays the stored response for repeats, so a write that carries a
-// key is safe to retry. Use one key per logical operation, and reuse it when
-// you retry that operation yourself.
+// carry key in the X-Idempotency-Key header, and lets the client retry those
+// writes after a lost response or a 5xx.
+//
+// One key is one operation on one endpoint. Use it only for a call to an
+// endpoint that stores responses by key (such as Projects.Deploy), which
+// then runs the write once and replays the stored response for repeats.
+// Reuse the key when you retry that operation yourself; do not send other
+// writes with the same context, because they will carry the key too and
+// will be retried even if their endpoint ignores it.
 func WithIdempotencyKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, idempotencyKeyCtxKey{}, key)
 }
@@ -419,14 +427,23 @@ func isIdempotentMethod(method string) bool {
 }
 
 // notSent reports whether the request certainly never reached the server:
-// the response was 429 (rejected before it ran), or the connection could
-// not be opened.
+// the response was 429 (rejected before it ran), or the connection to the
+// server or its proxy could not be opened. Other failures, such as a TLS
+// handshake error, are treated as possibly sent, which only costs a retry.
 func notSent(resp *http.Response, err error) bool {
 	if err == nil {
 		return resp != nil && resp.StatusCode == http.StatusTooManyRequests
 	}
 	var opErr *net.OpError
-	return errors.As(err, &opErr) && opErr.Op == "dial"
+	return errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect")
+}
+
+// stillRunning reports whether the server answered that an earlier request
+// with the same idempotency key is still being processed. The write is
+// running, so waiting and asking again with the same key is safe.
+func stillRunning(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode == http.StatusConflict &&
+		resp.Header.Get("X-Idempotency-Status") == "processing"
 }
 
 // Do sends an API request and returns the API response with automatic retry logic.
@@ -437,7 +454,8 @@ func notSent(resp *http.Response, err error) bool {
 // cases only when it carries an idempotency key (see WithIdempotencyKey, or
 // an X-Idempotency-Key header on the request). Without one, a write is only
 // retried when it certainly never ran: on 429, or when the connection could
-// not be opened.
+// not be opened. A keyed write that gets 409 because the same key is still
+// being processed is asked again, with the same key, after a backoff.
 func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*http.Response, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context must be non-nil")
@@ -446,7 +464,8 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 	if key := IdempotencyKeyFromContext(ctx); key != "" && req.Header.Get(IdempotencyKeyHeader) == "" && !isIdempotentMethod(req.Method) {
 		req.Header.Set(IdempotencyKeyHeader, key)
 	}
-	safeToRepeat := isIdempotentMethod(req.Method) || req.Header.Get(IdempotencyKeyHeader) != ""
+	keyed := req.Header.Get(IdempotencyKeyHeader) != ""
+	safeToRepeat := isIdempotentMethod(req.Method) || keyed
 	// A body that cannot be rebuilt cannot be sent twice.
 	canResend := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 
@@ -480,10 +499,11 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			}
 		}
 
-		// Clone the request for this attempt. Clone shares the body, which
-		// the previous attempt has already read, so rebuild it.
+		// Clone the request for this attempt. Clone shares the body, which an
+		// earlier attempt (or an earlier Do with this request) may already
+		// have read, so rebuild it.
 		reqClone := req.Clone(ctx)
-		if attempt > 0 && req.GetBody != nil {
+		if req.GetBody != nil {
 			body, bodyErr := req.GetBody()
 			if bodyErr != nil {
 				return nil, fmt.Errorf("rebuild request body for retry: %w", bodyErr)
@@ -502,6 +522,10 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			return nil, checkErr
 		}
 
+		if !shouldRetry && keyed && err == nil && stillRunning(resp) {
+			shouldRetry = true
+		}
+
 		// Never repeat a write that may already have run unless the server
 		// can deduplicate it.
 		if shouldRetry && (!canResend || (!safeToRepeat && !notSent(resp, err))) {
@@ -512,15 +536,8 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 			break
 		}
 
-		// If we have a response, drain and close the body before retrying
-		if resp != nil {
-			//nolint:errcheck // Best effort drain before retry
-			io.Copy(io.Discard, resp.Body)
-			//nolint:errcheck // Best effort close before retry
-			resp.Body.Close()
-		}
-
-		// Don't retry if this was the last attempt
+		// Don't retry if this was the last attempt. Keep its response body
+		// for the caller: it carries the API's error message.
 		if attempt == c.retryConfig.MaxRetries {
 			c.logger.Error("Max retries exceeded",
 				"attempts", attempt+1,
@@ -528,6 +545,14 @@ func (c *Client) Do(ctx context.Context, req *http.Request, v interface{}) (*htt
 				"url", safeURL,
 			)
 			break
+		}
+
+		// Drain and close the body before the next attempt
+		if resp != nil {
+			//nolint:errcheck // Best effort drain before retry
+			io.Copy(io.Discard, resp.Body)
+			//nolint:errcheck // Best effort close before retry
+			resp.Body.Close()
 		}
 	}
 

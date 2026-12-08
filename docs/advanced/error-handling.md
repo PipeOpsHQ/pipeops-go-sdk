@@ -90,7 +90,13 @@ The client retries for you:
 - Writes (`POST`, `PUT`, `PATCH`, `DELETE`) may already have run when their
   response is lost or they fail with `5xx`. They are retried in those cases
   only when they carry an idempotency key. Without one, a write is retried
-  only on `429` or when the connection could not be opened.
+  only on `429` or when the connection to the API (or its proxy) could not be
+  opened.
+- A keyed write that gets `409` with `X-Idempotency-Status: processing` (the
+  same key is still running) is asked again with the same key after a
+  backoff. If retries run out, the `409` is returned: the operation is still
+  running, so check its status or retry later with the same key, not a new
+  one.
 
 ### Retrying writes safely
 
@@ -103,10 +109,11 @@ ctx := pipeops.WithIdempotencyKey(ctx, "deploy-"+projectID+"-"+requestID)
 _, err := client.Projects.Deploy(ctx, projectID, opts)
 ```
 
-Use one key per logical operation, and reuse the same key if you retry the
-operation yourself after an error. A new key is a new operation. Only set a
-key on endpoints that honor it: the client retries keyed writes, and an
-endpoint that ignores the key can run them more than once.
+One key is one operation on one endpoint. Reuse the same key if you retry
+the operation yourself after an error; a new key is a new operation. Only
+set a key on endpoints that honor it, and don't send other writes with the
+same context: the client retries keyed writes, and an endpoint that ignores
+the key can run them more than once.
 
 ### Custom retry logic
 
